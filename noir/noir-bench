@@ -11,8 +11,9 @@ import subprocess
 import sys
 from pathlib import Path
 
-phase, n, folder = sys.argv[1], int(sys.argv[2]), Path(sys.argv[3])
-noir = Path(__file__).parent  # the Noir workspace with the leaf and parent circuits
+# Absolute paths, because the commands below run inside the Noir workspace.
+phase, n, folder = sys.argv[1], int(sys.argv[2]), Path(sys.argv[3]).resolve()
+noir = Path(__file__).resolve().parent  # the Noir workspace with the leaf and parent circuits
 target = noir / "target"  # where nargo puts the compiled circuits
 
 

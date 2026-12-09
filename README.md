@@ -28,15 +28,17 @@ Each run measures three phases:
 
 ## Running it
 
-Needs Make, Go and Python 3 on macOS or Linux. From the repository root:
+Needs Make and Python 3 on macOS or Linux, plus Go for gnark and `nargo` and
+`bb` for Noir. From the repository root:
 
 ```sh
-make bench-gnark                # N = 1, 2, 4, ..., 128, five runs each
-make bench-gnark N="2 4" RUNS=1 # chosen sizes and number of runs
+make bench                      # all frameworks, N = 1, 2, 4, ..., 128, five runs each
+make bench-gnark                # only gnark (or bench-noir for only Noir)
+make bench N="2 4" RUNS=1       # chosen sizes and number of runs
 ```
 
-Results go to `bench-results/gnark-bench-<date>-<time>.csv`, one row per
-phase per run:
+Each framework's results go to `bench-results/<framework>-bench-<date>-<time>.csv`,
+one row per phase per run:
 
 ```
 n,run,phase,time_ns,peak_memory_bytes
@@ -55,6 +57,18 @@ Groth16 on BN254. The parent circuit has its children's verifying key built
 in, so every level has its own circuit and keys. The circuits are in
 [gnark/circuits.go](gnark/circuits.go), the three phases in
 [gnark/main.go](gnark/main.go).
+
+## Noir
+
+UltraHonk on BN254 with nargo 1.0.0-beta.26 and bb 5.0.0-nightly.20260522.
+The circuits are in [noir/leaf](noir/leaf/src/main.nr) and
+[noir/parent](noir/parent/src/main.nr). [noir/noir-bench](noir/noir-bench)
+runs the three phases with the `nargo` and `bb` command line tools.
+
+Unlike gnark, one parent circuit serves every level: it takes its children's
+verifying key as an input instead of having it built in. So setup is the same
+for every `N`, while `bb` computes each proving key during proving. The key is
+not pinned to the circuit below, which costs soundness but not speed.
 
 ## Adding another framework
 
