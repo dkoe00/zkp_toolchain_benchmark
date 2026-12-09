@@ -28,12 +28,12 @@ Each run measures three phases:
 
 ## Running it
 
-Needs Make and Python 3 on macOS or Linux, plus Go for gnark and `nargo` and
-`bb` for Noir. From the repository root:
+Needs Make and Python 3 on macOS or Linux, plus Go for gnark, `nargo` and `bb`
+for Noir, and Rust for halo2. From the repository root:
 
 ```sh
 make bench                      # all frameworks, N = 1, 2, 4, ..., 128, five runs each
-make bench-gnark                # only gnark (or bench-noir for only Noir)
+make bench-gnark                # only gnark (or bench-noir, bench-halo2)
 make bench N="2 4" RUNS=1       # chosen sizes and number of runs
 ```
 
@@ -69,6 +69,24 @@ Unlike gnark, one parent circuit serves every level: it takes its children's
 verifying key as an input instead of having it built in. So setup is the same
 for every `N`, while `bb` computes each proving key during proving. The key is
 not pinned to the circuit below, which costs soundness but not speed.
+
+## halo2
+
+PLONK with KZG commitments on BN254, using Axiom's halo2-base 0.5.6 and
+snark-verifier-sdk 0.2.8 (needs Rust 1.91.1 or later). The circuits and phases
+are in [halo2/src/main.rs](halo2/src/main.rs), the hash in
+[halo2/src/poseidon2.rs](halo2/src/poseidon2.rs), since halo2-base has no
+Poseidon2.
+
+As in gnark, the parent circuit has its children's verifying key built in, so
+every level has its own circuit and keys. A parent does not finish verifying
+its children: it leaves the final pairing check to the level above, passing
+its inputs (the accumulator) on as public inputs. `verify` does that check
+for the whole tree.
+
+All circuits share one universal setup (SRS). In practice it comes from a
+public ceremony. `make bench-halo2` generates one once into `halo2/params`,
+outside the measurements, much as `bb` downloads its setup once.
 
 ## Adding another framework
 
