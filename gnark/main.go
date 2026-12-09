@@ -102,16 +102,16 @@ func verify(dir string) {
 	check(groth16.Verify(proof, vk, public, stdgroth16.GetNativeVerifierOptions(field, field)))
 }
 
-// hashChain returns x[0..steps] with x[0] = 1 and x[i+1] = H(x[i]), where H is
-// Poseidon2, the same hash the leaf circuit uses.
+// hashChain returns x[0..steps] with x[0] = 1 and x[i+1] = H(x[i]), with the
+// same hash H as the leaf circuit.
 func hashChain(steps int) []fr.Element {
 	chain := make([]fr.Element, steps+1)
 	chain[0].SetOne()
-	hasher := poseidon2.NewMerkleDamgardHasher()
+	permutation := poseidon2.NewPermutation(4, 8, 56)
 	for i := 1; i <= steps; i++ {
-		hasher.Reset()
-		hasher.Write(chain[i-1].Marshal())
-		chain[i].SetBytes(hasher.Sum(nil))
+		state := []fr.Element{chain[i-1], {}, {}, {}}
+		permutation.Permutation(state)
+		chain[i] = state[0]
 	}
 	return chain
 }

@@ -6,29 +6,32 @@ import (
 	"github.com/consensys/gnark/constraint"
 	"github.com/consensys/gnark/frontend"
 	"github.com/consensys/gnark/std/algebra/emulated/sw_bn254"
-	"github.com/consensys/gnark/std/hash/poseidon2"
 	"github.com/consensys/gnark/std/math/emulated"
+	"github.com/consensys/gnark/std/permutation/poseidon2"
 	stdgroth16 "github.com/consensys/gnark/std/recursion/groth16"
 )
 
 const hashesPerLeaf = 8
 
-// leafCircuit proves that hashing Start hashesPerLeaf times gives End.
+// leafCircuit proves that hashing Start hashesPerLeaf times gives End. The
+// hash of x is the first output of the Poseidon2 permutation of [x, 0, 0, 0].
 type leafCircuit struct {
 	Start frontend.Variable `gnark:",public"`
 	End   frontend.Variable `gnark:",public"`
 }
 
 func (c *leafCircuit) Define(api frontend.API) error {
-	hasher, err := poseidon2.New(api)
+	permutation, err := poseidon2.NewPoseidon2FromParameters(api, 4, 8, 56)
 	if err != nil {
 		return err
 	}
 	current := c.Start
 	for range hashesPerLeaf {
-		hasher.Reset()
-		hasher.Write(current)
-		current = hasher.Sum()
+		state := []frontend.Variable{current, 0, 0, 0}
+		if err := permutation.Permutation(state); err != nil {
+			return err
+		}
+		current = state[0]
 	}
 	api.AssertIsEqual(c.End, current)
 	return nil

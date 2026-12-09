@@ -5,8 +5,11 @@ recursion, and how much memory they need.
 
 ## The task
 
-Let `H` be the Poseidon2 hash on the BN254 scalar field and start a chain at
-`x0 = 1`, with `x(i+1) = H(xi)`.
+Let `H(x)` be the first output of the Poseidon2 permutation of `[x, 0, 0, 0]`
+on the BN254 scalar field (width 4, 8 full and 56 partial rounds, as built into
+Barretenberg and gnark-crypto). For `x = 1`, it is
+`0x02a04ea402711ced2d4bc39608cc5350a7db4af98ec2950d4d1ec30334d6c2b4`. Start a
+chain at `x0 = 1`, with `x(i+1) = H(xi)`.
 
 1. **Leaves:** each of the `N` leaf proofs shows that hashing its start value
    8 times gives its end value. Together, the leaves cover `8N` hash steps.
@@ -44,7 +47,7 @@ wall time and peak memory (peak RSS). The time includes starting the process
 and reading or writing its keys and proofs, which phases pass to each other
 through files. If a phase fails, the benchmark stops.
 
-`GOMAXPROCS=4` limits gnark to four CPU cores.
+Every framework uses all CPU cores.
 
 ## gnark
 
@@ -52,11 +55,6 @@ Groth16 on BN254. The parent circuit has its children's verifying key built
 in, so every level has its own circuit and keys. The circuits are in
 [gnark/circuits.go](gnark/circuits.go), the three phases in
 [gnark/main.go](gnark/main.go).
-
-`H` is gnark-crypto v0.21.0's Poseidon2 (width 2, 6 full and 50 partial
-rounds, `x^5` S-box) in Merkle–Damgård mode, hashing one field element from a
-zero state. For input `1`, the output is
-`12157562999385135173166708316607836110878334226144932937475223226141207470306`.
 
 ## Adding another framework
 
