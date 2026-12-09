@@ -1,261 +1,145 @@
+// Usage: gnark-bench <setup|prove|verify> <n> <dir>
+//
+// Builds n leaf proofs and aggregates them pairwise, level by level, into one
+// final proof. Each phase runs as its own process so that bench.py can measure
+// its time and peak memory separately. Phases pass keys and proofs to each
+// other through files in dir.
 package main
 
 import (
-	"bytes"
-	"errors"
-	"flag"
+	"bufio"
 	"fmt"
-	"log"
+	"io"
+	"os"
 	"strconv"
-	"time"
 
 	"github.com/consensys/gnark-crypto/ecc"
 	"github.com/consensys/gnark-crypto/ecc/bn254/fr"
 	"github.com/consensys/gnark-crypto/ecc/bn254/fr/poseidon2"
 	"github.com/consensys/gnark/backend/groth16"
 	"github.com/consensys/gnark/backend/witness"
-	"github.com/consensys/gnark/constraint"
 	"github.com/consensys/gnark/frontend"
 	"github.com/consensys/gnark/frontend/cs/r1cs"
-	"github.com/consensys/gnark/std/algebra/emulated/sw_bn254"
 	stdgroth16 "github.com/consensys/gnark/std/recursion/groth16"
 )
 
 var field = ecc.BN254.ScalarField()
 
-// referenceChain computes H repeatedly, starting at 1. Each call to H hashes
-// one canonical field element from the zero initial state.
-func referenceChain(leafCount int) ([]fr.Element, error) {
-	chain := make([]fr.Element, leafCount*hashesPerLeaf+1)
+func main() {
+	phase, dir := os.Args[1], os.Args[3]
+	n, err := strconv.Atoi(os.Args[2])
+	check(err)
+	switch phase {
+	case "setup":
+		setup(n, dir)
+	case "prove":
+		prove(n, dir)
+	case "verify":
+		verify(dir)
+	}
+}
+
+// setup compiles the circuit of every level and generates its keys. Level 0
+// is the leaves; level L has n/2^L proofs, so the last level has one.
+func setup(n int, dir string) {
+	var circuit frontend.Circuit = &leafCircuit{}
+	for level := 0; 1<<level <= n; level++ {
+		ccs, err := frontend.Compile(field, r1cs.NewBuilder, circuit)
+		check(err)
+		pk, vk, err := groth16.Setup(ccs)
+		check(err)
+		save(fmt.Sprintf("%s/ccs%d", dir, level), ccs.WriteTo)
+		save(fmt.Sprintf("%s/pk%d", dir, level), pk.WriteRawTo)
+		save(dir+"/vk", vk.WriteTo) // only the last level's key is needed later
+		circuit = newParentCircuit(ccs, vk)
+	}
+}
+
+// prove creates the n leaf proofs, then one proof per pair on each level above.
+func prove(n int, dir string) {
+	chain := hashChain(n * hashesPerLeaf)
+	var proof groth16.Proof
+	var public witness.Witness
+	var children []childProof // the proofs of the level below
+	for level := 0; 1<<level <= n; level++ {
+		ccs := groth16.NewCS(ecc.BN254)
+		load(fmt.Sprintf("%s/ccs%d", dir, level), ccs.ReadFrom)
+		pk := groth16.NewProvingKey(ecc.BN254)
+		load(fmt.Sprintf("%s/pk%d", dir, level), pk.UnsafeReadFrom)
+
+		var proofs []childProof
+		steps := hashesPerLeaf << level // hash steps covered by each proof
+		for i := 0; i < n>>level; i++ {
+			start, end := chain[i*steps], chain[(i+1)*steps]
+			var assignment frontend.Circuit = &leafCircuit{Start: start, End: end}
+			if level > 0 {
+				assignment = &parentCircuit{Start: start, End: end, Left: children[2*i], Right: children[2*i+1]}
+			}
+			full, err := frontend.NewWitness(assignment, field)
+			check(err)
+			proof, err = groth16.Prove(ccs, pk, full, stdgroth16.GetNativeProverOptions(field, field))
+			check(err)
+			public, err = full.Public()
+			check(err)
+			proofs = append(proofs, toChildProof(proof, public))
+		}
+		children = proofs
+	}
+	// After the loop, proof and public belong to the single final proof.
+	save(dir+"/proof", proof.WriteTo)
+	save(dir+"/public", public.WriteTo)
+}
+
+// verify checks the final proof against its public inputs.
+func verify(dir string) {
+	vk := groth16.NewVerifyingKey(ecc.BN254)
+	load(dir+"/vk", vk.ReadFrom)
+	proof := groth16.NewProof(ecc.BN254)
+	load(dir+"/proof", proof.ReadFrom)
+	public, err := witness.New(field)
+	check(err)
+	load(dir+"/public", public.ReadFrom)
+	check(groth16.Verify(proof, vk, public, stdgroth16.GetNativeVerifierOptions(field, field)))
+}
+
+// hashChain returns x[0..steps] with x[0] = 1 and x[i+1] = H(x[i]), where H is
+// Poseidon2, the same hash the leaf circuit uses.
+func hashChain(steps int) []fr.Element {
+	chain := make([]fr.Element, steps+1)
 	chain[0].SetOne()
 	hasher := poseidon2.NewMerkleDamgardHasher()
-	for i := 1; i < len(chain); i++ {
+	for i := 1; i <= steps; i++ {
 		hasher.Reset()
-		if _, err := hasher.Write(chain[i-1].Marshal()); err != nil {
-			return nil, fmt.Errorf("hash reference chain step %d: %w", i, err)
-		}
+		hasher.Write(chain[i-1].Marshal())
 		chain[i].SetBytes(hasher.Sum(nil))
 	}
-	return chain, nil
+	return chain
 }
 
-func leafState(chain []fr.Element, index int) publicState {
-	start := index * hashesPerLeaf
-	return publicState{Start: chain[start], End: chain[start+hashesPerLeaf], Height: 0, Count: 1}
+// save writes a file with a function like pk.WriteTo. The writes are buffered
+// because keys are written in many small pieces.
+func save(path string, write func(io.Writer) (int64, error)) {
+	file, err := os.Create(path)
+	check(err)
+	defer file.Close()
+	buffer := bufio.NewWriter(file)
+	_, err = write(buffer)
+	check(err)
+	check(buffer.Flush())
 }
 
-type proofLevel struct {
-	constraints  constraint.ConstraintSystem
-	provingKey   groth16.ProvingKey
-	verifyingKey groth16.VerifyingKey
+// load reads a file with a function like pk.ReadFrom.
+func load(path string, read func(io.Reader) (int64, error)) {
+	file, err := os.Open(path)
+	check(err)
+	defer file.Close()
+	_, err = read(bufio.NewReader(file))
+	check(err)
 }
 
-type provedStatement struct {
-	proof  groth16.Proof
-	public witness.Witness
-}
-
-func stage(phase string, height int) {
-	fmt.Printf("stage,%s,%d\n", phase, height)
-}
-
-func reportTiming(phase, level string, elapsed time.Duration, proofCount int) {
-	fmt.Printf("measurement,%s,%s,%d,%d,0\n", phase, level, elapsed.Nanoseconds(), proofCount)
-}
-
-func setupLevel(height int, circuit frontend.Circuit) (proofLevel, time.Duration, error) {
-	stage("compile_setup", height)
-	start := time.Now()
-	ccs, err := frontend.Compile(field, r1cs.NewBuilder, circuit)
+// check stops the program on any error. bench.py then sees the failure.
+func check(err error) {
 	if err != nil {
-		return proofLevel{}, 0, fmt.Errorf("compile level %d: %w", height, err)
-	}
-	pk, vk, err := groth16.Setup(ccs)
-	if err != nil {
-		return proofLevel{}, 0, fmt.Errorf("set up level %d: %w", height, err)
-	}
-	return proofLevel{ccs, pk, vk}, time.Since(start), nil
-}
-
-func (level proofLevel) parent() (*parentCircuit, error) {
-	key, err := stdgroth16.ValueOfVerifyingKeyFixed[sw_bn254.G1Affine, sw_bn254.G2Affine, sw_bn254.GTEl](level.verifyingKey)
-	if err != nil {
-		return nil, err
-	}
-	placeholder := func() childProof {
-		return childProof{
-			Proof:   stdgroth16.PlaceholderProof[sw_bn254.G1Affine, sw_bn254.G2Affine](level.constraints),
-			Witness: stdgroth16.PlaceholderWitness[sw_bn254.ScalarField](level.constraints),
-		}
-	}
-	return &parentCircuit{Left: placeholder(), Right: placeholder(), ChildKey: key}, nil
-}
-
-func (level proofLevel) prove(assignment frontend.Circuit) (provedStatement, time.Duration, error) {
-	full, err := frontend.NewWitness(assignment, field)
-	if err != nil {
-		return provedStatement{}, 0, fmt.Errorf("build prover witness: %w", err)
-	}
-	public, err := full.Public()
-	if err != nil {
-		return provedStatement{}, 0, fmt.Errorf("extract public witness: %w", err)
-	}
-	options := stdgroth16.GetNativeProverOptions(field, field)
-	start := time.Now()
-	proof, err := groth16.Prove(level.constraints, level.provingKey, full, options)
-	elapsed := time.Since(start)
-	if err != nil {
-		return provedStatement{}, 0, fmt.Errorf("prove: %w", err)
-	}
-	return provedStatement{proof, public}, elapsed, nil
-}
-
-func encodeProof(proof groth16.Proof) ([]byte, error) {
-	var buffer bytes.Buffer
-	if _, err := proof.WriteTo(&buffer); err != nil {
-		return nil, err
-	}
-	return buffer.Bytes(), nil
-}
-
-func verifyEncodedProof(encoded []byte, key groth16.VerifyingKey, expected publicState) error {
-	proof := groth16.NewProof(ecc.BN254)
-	if _, err := proof.ReadFrom(bytes.NewReader(encoded)); err != nil {
-		return fmt.Errorf("decode proof: %w", err)
-	}
-	// Both circuits expose the same public inputs in the same order.
-	public, err := frontend.NewWitness(&leafCircuit{State: expected}, field, frontend.PublicOnly())
-	if err != nil {
-		return fmt.Errorf("build verifier witness: %w", err)
-	}
-	return groth16.Verify(proof, key, public, stdgroth16.GetNativeVerifierOptions(field, field))
-}
-
-func (p provedStatement) child() (childProof, error) {
-	proof, err := stdgroth16.ValueOfProof[sw_bn254.G1Affine, sw_bn254.G2Affine](p.proof)
-	if err != nil {
-		return childProof{}, err
-	}
-	public, err := stdgroth16.ValueOfWitness[sw_bn254.ScalarField](p.public)
-	if err != nil {
-		return childProof{}, err
-	}
-	return childProof{Proof: proof, Witness: public}, nil
-}
-
-func run(leafCount int) error {
-	if leafCount < 1 || leafCount > 128 || leafCount&(leafCount-1) != 0 {
-		return errors.New("-n must be a power of two between 1 and 128")
-	}
-	stage("reference_chain", 0)
-	chain, err := referenceChain(leafCount)
-	if err != nil {
-		return err
-	}
-
-	level, compileSetupTime, err := setupLevel(0, &leafCircuit{})
-	if err != nil {
-		return err
-	}
-	leafKey := level.verifyingKey
-	children := make([]provedStatement, leafCount)
-	stage("prove_leaves", 0)
-	var provingTime time.Duration
-	for i := range children {
-		leaf, elapsed, err := level.prove(&leafCircuit{State: leafState(chain, i)})
-		if err != nil {
-			return fmt.Errorf("leaf %d: %w", i+1, err)
-		}
-		children[i] = leaf
-		provingTime += elapsed
-	}
-
-	stage("serialize_leaf_proofs", 0)
-	encodedLeaves := make([][]byte, leafCount)
-	for i, leaf := range children {
-		encodedLeaves[i], err = encodeProof(leaf.proof)
-		if err != nil {
-			return fmt.Errorf("serialize leaf proof %d: %w", i+1, err)
-		}
-	}
-
-	height := 0
-	for len(children) > 1 {
-		height++
-		stage("prepare_parent", height)
-		circuit, err := level.parent()
-		if err != nil {
-			return fmt.Errorf("build level %d circuit: %w", height, err)
-		}
-		parentLevel, elapsed, err := setupLevel(height, circuit)
-		if err != nil {
-			return err
-		}
-		level = parentLevel
-		compileSetupTime += elapsed
-		parents := make([]provedStatement, len(children)/2)
-		count := 1 << height
-		stage("prove_aggregation", height)
-		for i := range parents {
-			left, err := children[2*i].child()
-			if err != nil {
-				return fmt.Errorf("convert left child at level %d: %w", height, err)
-			}
-			right, err := children[2*i+1].child()
-			if err != nil {
-				return fmt.Errorf("convert right child at level %d: %w", height, err)
-			}
-			start := i * count * hashesPerLeaf
-			end := start + count*hashesPerLeaf
-			state := publicState{Start: chain[start], End: chain[end], Height: height, Count: count}
-			parent, elapsed, err := level.prove(&parentCircuit{State: state, Left: left, Right: right})
-			if err != nil {
-				return fmt.Errorf("level %d proof %d: %w", height, i+1, err)
-			}
-			parents[i] = parent
-			provingTime += elapsed
-		}
-		children = parents
-	}
-	reportTiming("compile_setup", "", compileSetupTime, 0)
-	reportTiming("prove", "", provingTime, 2*leafCount-1)
-
-	encodedFinal := encodedLeaves[0]
-	if height > 0 {
-		stage("serialize_final_proof", height)
-		encodedFinal, err = encodeProof(children[0].proof)
-		if err != nil {
-			return fmt.Errorf("serialize final proof: %w", err)
-		}
-	}
-	fmt.Printf("measurement,final_proof_size,%d,0,1,%d\n", height, len(encodedFinal))
-
-	stage("verify_final", height)
-	start := time.Now()
-	end := len(chain) - 1
-	expected := publicState{Start: chain[0], End: chain[end], Height: height, Count: leafCount}
-	err = verifyEncodedProof(encodedFinal, level.verifyingKey, expected)
-	elapsed := time.Since(start)
-	if err != nil {
-		return fmt.Errorf("verify final proof: %w", err)
-	}
-	reportTiming("verify_final", strconv.Itoa(height), elapsed, 1)
-
-	stage("verify_leaves", 0)
-	start = time.Now()
-	for i, encoded := range encodedLeaves {
-		if err := verifyEncodedProof(encoded, leafKey, leafState(chain, i)); err != nil {
-			return fmt.Errorf("verify leaf proof %d: %w", i+1, err)
-		}
-	}
-	reportTiming("verify_leaves", "0", time.Since(start), leafCount)
-	return nil
-}
-
-func main() {
-	leafCount := flag.Int("n", 4, "number of leaves (1, 2, 4, 8, 16, 32, 64, or 128)")
-	flag.Parse()
-	if err := run(*leafCount); err != nil {
-		log.Fatal(err)
+		panic(err)
 	}
 }
