@@ -1,0 +1,6 @@
+[package]
+name = "parent"
+type = "bin"
+
+[dependencies]
+bb_proof_verification = { git = "https://github.com/AztecProtocol/aztec-packages", tag = "v5.0.0-nightly.20260522", directory = "barretenberg/noir/bb_proof_verification" }

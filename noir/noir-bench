@@ -1,0 +1,87 @@
+#!/usr/bin/env python3
+"""Usage: noir-bench <setup|prove|verify> <n> <folder>
+
+The same task as gnark/main.go, run with the nargo and bb command line tools:
+n leaf proofs are aggregated pairwise, level by level, into one final proof.
+Phases pass keys and proofs to each other through files in folder.
+"""
+import json
+import math
+import subprocess
+import sys
+from pathlib import Path
+
+phase, n, folder = sys.argv[1], int(sys.argv[2]), Path(sys.argv[3])
+noir = Path(__file__).parent  # the Noir workspace with the leaf and parent circuits
+target = noir / "target"  # where nargo puts the compiled circuits
+
+
+# setup compiles both circuits and writes their verifying keys. Unlike gnark,
+# bb needs no per-circuit key generation, and the parent circuit takes the
+# children's key as an input, so the same two circuits work for any n.
+def setup():
+    run("nargo", "compile", "--workspace", "--force")
+    for circuit in ["leaf", "parent"]:
+        run("bb", "write_vk", "-b", target / f"{circuit}.json", "-o", folder / circuit, "-t", "noir-recursive")
+
+
+# prove creates the n leaf proofs, then one proof per pair on each level above.
+# Proof number i of a level goes into the folder proof-<level>-<i>.
+def prove():
+    start = "1"
+    for i in range(n):
+        prove_one("leaf", {"start": start}, f"proof-0-{i}")
+        start = fields(folder / f"proof-0-{i}" / "public_inputs")[1]  # the next leaf starts at this end
+
+    for level in range(1, int(math.log2(n)) + 1):
+        child = folder / ("leaf" if level == 1 else "parent")  # the circuit of the level below
+        for i in range(n >> level):
+            left = folder / f"proof-{level - 1}-{2 * i}"
+            right = folder / f"proof-{level - 1}-{2 * i + 1}"
+            inputs = {
+                "key": fields(child / "vk"),
+                "key_hash": fields(child / "vk_hash")[0],
+                "left_proof": fields(left / "proof"),
+                "left": fields(left / "public_inputs"),
+                "right_proof": fields(right / "proof"),
+                "right": fields(right / "public_inputs"),
+            }
+            prove_one("parent", inputs, f"proof-{level}-{i}")
+
+
+# prove_one computes the witness for the inputs with nargo, then proves with bb.
+def prove_one(circuit, inputs, output):
+    # nargo reads inputs from a TOML file. JSON strings and lists are valid TOML.
+    lines = [f"{name} = {json.dumps(value)}" for name, value in inputs.items()]
+    (folder / "inputs.toml").write_text("\n".join(lines))
+    run("nargo", "execute", "--package", circuit, "-p", folder / "inputs", folder / "witness")
+    run("bb", "prove", "-b", target / f"{circuit}.json", "-w", folder / "witness.gz",
+        "-k", folder / circuit / "vk", "-o", folder / output, "-t", "noir-recursive")
+
+
+# verify checks the final proof against its public inputs.
+def verify():
+    circuit = "leaf" if n == 1 else "parent"
+    final = folder / f"proof-{int(math.log2(n))}-0"
+    run("bb", "verify", "-k", folder / circuit / "vk", "-p", final / "proof", "-i", final / "public_inputs",
+        "-t", "noir-recursive")
+
+
+# fields reads a file written by bb, which stores field elements as 32-byte
+# numbers, and returns them as hex strings, the form nargo reads them in.
+def fields(path):
+    data = path.read_bytes()
+    return ["0x" + data[i:i + 32].hex() for i in range(0, len(data), 32)]
+
+
+# run runs a command in the Noir workspace and stops on failure.
+def run(*command):
+    subprocess.run(command, cwd=noir, check=True)
+
+
+if phase == "setup":
+    setup()
+elif phase == "prove":
+    prove()
+elif phase == "verify":
+    verify()
